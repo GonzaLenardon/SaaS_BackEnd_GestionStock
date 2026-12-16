@@ -56,6 +56,18 @@ Productos.init(
       type: S.STRING,
       allowNull: true,
     },
+    // Clasificacion del producto (configurable por tenant, ver
+    // config.usar_clasificacion_producto). Dos ejes independientes:
+    //   publico: Hombre/Mujer/Infantil/Unisex  (NULL = sin clasificar)
+    //   rubro:   texto definido por el tenant  (NULL = sin rubro)
+    publico: {
+      type: S.STRING,
+      allowNull: true,
+    },
+    rubro: {
+      type: S.STRING,
+      allowNull: true,
+    },
     createdAt: {
       type: S.DATE,
       allowNull: false,

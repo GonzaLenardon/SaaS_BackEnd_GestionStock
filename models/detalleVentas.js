@@ -43,6 +43,17 @@ DetalleVentas.init(
       defaultValue: false,
       comment: 'true si este producto es parte de un cambio',
     },
+    publico: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      comment:
+        'Snapshot del publico del producto al vender (Hombre/Mujer/Infantil/Unisex). NULL = sin clasificar',
+    },
+    rubro: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      comment: 'Snapshot del rubro del producto al vender. NULL = sin rubro',
+    },
     es_reversado: {
       type: DataTypes.BOOLEAN,
       allowNull: false,

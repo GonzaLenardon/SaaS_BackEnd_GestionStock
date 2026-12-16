@@ -1,5 +1,6 @@
 const { ClienteConfig, Clientes, TipoVenta } = require('../models');
 const { invalidarCache } = require('../utils/numeracion');
+const { CLAVE_ACTIVO, CLAVE_RUBROS, parsearRubros } = require('../utils/clasificacion');
 const db = require('../db/conection');
 
 const DEFAULT_CONFIG = {
@@ -15,6 +16,9 @@ const DEFAULT_CONFIG = {
   imprimir_precio_etiqueta: 'false',
   tipo_venta_precio_etiqueta: '',
   margen_impresora_etiqueta: '4',
+  // Clasificacion de producto (publico + rubro): apagada por defecto.
+  usar_clasificacion_producto: 'false',
+  rubros_producto: '[]',
 };
 
 // Campos que se almacenan en la tabla clientes (no en key-value)
@@ -28,6 +32,7 @@ const CLAVES_BOOLEANAS = new Set([
   'permitir_stock_negativo',
   'imprimir_precio_etiqueta',
   'numeracion_por_correlativo',
+  CLAVE_ACTIVO,
 ]);
 
 // Claves enumeradas: solo los valores permitidos.
@@ -131,6 +136,19 @@ const validarValor = async (key, valorCrudo, id_cliente) => {
       };
     }
     return { ok: true, valor: String(idTipo) };
+  }
+
+  // Rubros de la clasificacion de producto: JSON array de textos.
+  if (key === CLAVE_RUBROS) {
+    const rubros = parsearRubros(texto);
+    if (rubros === null) {
+      return {
+        ok: false,
+        mensaje:
+          'Los rubros deben ser una lista de textos (maximo 50, hasta 60 caracteres cada uno).',
+      };
+    }
+    return { ok: true, valor: JSON.stringify(rubros) };
   }
 
   return { ok: true, valor: texto };

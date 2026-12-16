@@ -12,6 +12,11 @@
  *   3. Nombre igual o muy parecido (tolerancia a errores de tipeo).
  *   4. Modelo y color "compatibles": iguales, del mismo grupo de
  *      equivalencia, o alguno de los dos es un valor sin especificar.
+ *   5. Publico "compatible": si AMBOS tienen publico cargado y es distinto,
+ *      NO son el mismo producto (un Hombre y un Mujer con igual nombre son
+ *      dos fichas distintas y se cargan sin avisar). Si falta el publico de
+ *      alguno de los dos, no se puede afirmar que sean distintos y se avisa
+ *      igual (el usuario decide).
  *
  * Normalizacion: minusculas, sin acentos, sin espacios extra.
  */
@@ -97,6 +102,23 @@ const valoresCompatibles = (campo, a, b) => {
   return false;
 };
 
+/**
+ * Indica si dos publicos se pueden considerar el mismo producto.
+ *
+ * - Si los DOS tienen valor y son distintos, son productos distintos.
+ * - Si falta alguno, no se puede afirmar que sean distintos: se conserva la
+ *   posibilidad de duplicado y el usuario decide.
+ *
+ * @param {string|null} a - publico del producto a guardar
+ * @param {string|null} b - publico del producto existente
+ */
+const publicosCompatibles = (a, b) => {
+  const pa = normalizar(a);
+  const pb = normalizar(b);
+  if (pa && pb && pa !== pb) return false;
+  return true;
+};
+
 /** Distancia de edicion (Levenshtein) entre dos cadenas. */
 const distanciaLevenshtein = (a, b) => {
   const m = a.length;
@@ -146,8 +168,9 @@ const nombresSimilares = (a, b) => {
 /**
  * Busca productos que probablemente son el mismo que el indicado.
  *
- * @param {object} producto - { nombre, marca, modelo, color, talle }
+ * @param {object} producto - { nombre, marca, modelo, color, talle, publico }
  *   `talle` puede ser un string o un array de talles.
+ *   `publico` es opcional: sin el, la regla 5 no se aplica.
  * @param {number} id_cliente - tenant
  * @param {number|null} excluirId - producto a excluir (edicion)
  * @param {object} Productos - modelo Sequelize
@@ -170,6 +193,7 @@ const buscarPosiblesDuplicados = async (
   const marca = normalizar(producto.marca);
   const modelo = normalizar(producto.modelo);
   const color = normalizar(producto.color);
+  const publico = normalizar(producto.publico);
 
   const talles = (
     Array.isArray(producto.talle) ? producto.talle : [producto.talle]
@@ -202,6 +226,8 @@ const buscarPosiblesDuplicados = async (
       'modelo',
       'color',
       'talle',
+      'publico',
+      'rubro',
       'activo',
     ],
     raw: true,
@@ -213,6 +239,7 @@ const buscarPosiblesDuplicados = async (
     const cModelo = normalizar(candidato.modelo);
     const cColor = normalizar(candidato.color);
     const cTalle = normalizar(candidato.talle);
+    const cPublico = normalizar(candidato.publico);
 
     if (marca && cMarca && marca !== cMarca) return false;
     if (cTalle && !talles.some((t) => normalizar(t) === cTalle)) return false;
@@ -222,6 +249,10 @@ const buscarPosiblesDuplicados = async (
     if (!valoresCompatibles('modelo', modelo, cModelo)) return false;
     if (!valoresCompatibles('color', color, cColor)) return false;
 
+    // Publicos cargados y distintos = dos productos distintos (Hombre vs
+    // Mujer con el mismo nombre y talle no son duplicados).
+    if (!publicosCompatibles(publico, cPublico)) return false;
+
     return true;
   });
 };
@@ -229,6 +260,7 @@ const buscarPosiblesDuplicados = async (
 module.exports = {
   normalizar,
   valoresCompatibles,
+  publicosCompatibles,
   nombresSimilares,
   distanciaLevenshtein,
   buscarPosiblesDuplicados,

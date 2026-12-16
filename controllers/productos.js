@@ -19,6 +19,7 @@ const { fechaActual } = require('../utils/fechaHelper');
 const { getNextCorrelative } = require('../utils/correlativo');
 const { validarCurvaDelTenant } = require('../utils/validarTenant');
 const { buscarPosiblesDuplicados } = require('../utils/duplicados');
+const { validarPublico, validarRubro, leerConfigClasificacion } = require('../utils/clasificacion');
 const {
   usaNumeracionCorrelativa,
   numeroVisible,
@@ -81,8 +82,21 @@ const addProductos = async (req, res) => {
       precio_venta,
       observaciones,
       id_curva,
+      publico,
+      rubro,
       id_cliente: bodyClientId,
     } = req.body;
+
+    // Clasificacion de producto (opcional): publico fijo del SaaS, rubro
+    // definido por el tenant. Sin clasificar = null.
+    const clasifPublico = validarPublico(publico);
+    if (!clasifPublico.ok) {
+      return res.status(400).json({ message: clasifPublico.mensaje });
+    }
+    const clasifRubro = validarRubro(rubro);
+    if (!clasifRubro.ok) {
+      return res.status(400).json({ message: clasifRubro.mensaje });
+    }
 
     // El superadmin no tiene tenant propio: debe indicar a que cliente
     // pertenece el producto (mismo patron que addSucursal / addCurva).
@@ -103,7 +117,7 @@ const addProductos = async (req, res) => {
     // Solo se corta el flujo si el cliente NO confirmo el duplicado.
     if (!req.body.confirmar_duplicado) {
       const duplicados = await buscarPosiblesDuplicados(
-        { nombre, marca, modelo, color, talle },
+        { nombre, marca, modelo, color, talle, publico: clasifPublico.valor },
         targetClientId
       );
 
@@ -154,6 +168,8 @@ const addProductos = async (req, res) => {
       id_cliente: targetClientId,
       id_curva: curvaFinal || null,
       correlativo,
+      publico: clasifPublico.valor,
+      rubro: clasifRubro.valor,
     });
 
     const id = newProd.id_producto;
@@ -220,6 +236,16 @@ const addProductosCurva = async (req, res) => {
       return res.status(400).json({ message: 'La curva debe tener al menos un talle' });
     }
 
+    // Clasificacion: la misma para todos los productos de la curva.
+    const clasifPublico = validarPublico(datos.publico);
+    if (!clasifPublico.ok) {
+      return res.status(400).json({ message: clasifPublico.mensaje });
+    }
+    const clasifRubro = validarRubro(datos.rubro);
+    if (!clasifRubro.ok) {
+      return res.status(400).json({ message: clasifRubro.mensaje });
+    }
+
     // Normalizar talles: sin vacios ni repetidos
     const vistos = new Set();
     const tallesNormalizados = [];
@@ -255,7 +281,14 @@ const addProductosCurva = async (req, res) => {
       }
     }
 
-    // Detectar de una vez los talles que ya existen como producto
+    // Detectar de una vez los talles que ya existen como producto.
+    // Con la clasificacion ACTIVA el publico tambien define la identidad: un
+    // talle con otro publico NO es el mismo producto y no se omite. Si el que
+    // se carga viene sin publico, solo coincide con los que tampoco lo tienen;
+    // contra uno clasificado pasa al aviso de duplicados (decide el usuario).
+    // Con la clasificacion APAGADA la comparacion es la de siempre, aunque
+    // queden productos con publico de cuando estaba activa.
+    const cfgClasif = await leerConfigClasificacion(targetClientId);
     const existentes = await Productos.findAll({
       where: {
         id_cliente: targetClientId,
@@ -264,8 +297,9 @@ const addProductosCurva = async (req, res) => {
         modelo,
         color,
         talle: tallesNormalizados.map((t) => t.talle),
+        ...(cfgClasif.activo ? { publico: clasifPublico.valor ?? null } : {}),
       },
-      attributes: ['id_producto', 'codigo', 'talle'],
+      attributes: ['id_producto', 'codigo', 'talle', 'publico', 'rubro'],
     });
 
     const mapaExistentes = {};
@@ -309,6 +343,7 @@ const addProductosCurva = async (req, res) => {
           modelo,
           color,
           talle: aCrear.map((t) => t.talle),
+          publico: clasifPublico.valor,
         },
         targetClientId
       );
@@ -353,6 +388,8 @@ const addProductosCurva = async (req, res) => {
             id_cliente: targetClientId,
             id_curva: idCurva,
             correlativo,
+            publico: clasifPublico.valor,
+            rubro: clasifRubro.valor,
           },
           { transaction: t },
         );
@@ -444,6 +481,8 @@ const productosStock = async (req, res) => {
   p.precio_venta,
   p.id_curva,
   p.correlativo,
+  p.publico,
+  p.rubro,
   COALESCE(suma_stock.total_stock, 0) AS stock_total_producto,
 
   CASE 
@@ -499,7 +538,7 @@ WHERE 1=1
 GROUP BY 
   p.id_producto, p.nombre, p.codigo, p.marca, p.modelo, 
   p.talle, p.color, p.porcentaje, p.observaciones, p.precio_venta, 
-  p.costo, p.id_curva, p.correlativo, suma_stock.total_stock
+  p.costo, p.id_curva, p.correlativo, p.publico, p.rubro, suma_stock.total_stock
 ORDER BY p.nombre;
 `;
 
@@ -532,6 +571,8 @@ const updateProductos = async (req, res) => {
     precio_venta,
     observaciones,
     id_curva,
+    publico,
+    rubro,
   } = req.body;
 
   try {
@@ -543,6 +584,28 @@ const updateProductos = async (req, res) => {
 
     if (!productoExistente) {
       return res.status(404).json({ message: 'Registro no encontrado' });
+    }
+
+    // Clasificacion final: la del body si viene, la guardada si no. Se
+    // resuelve ANTES de la deteccion de duplicados, porque el publico define
+    // si dos fichas son el mismo producto. Un PUT parcial (por ejemplo solo
+    // el precio) no toca la clasificacion.
+    let publicoFinal = productoExistente.publico;
+    if (publico !== undefined) {
+      const clasif = validarPublico(publico);
+      if (!clasif.ok) {
+        return res.status(400).json({ message: clasif.mensaje });
+      }
+      publicoFinal = clasif.valor;
+    }
+
+    let rubroFinal = productoExistente.rubro;
+    if (rubro !== undefined) {
+      const clasif = validarRubro(rubro);
+      if (!clasif.ok) {
+        return res.status(400).json({ message: clasif.mensaje });
+      }
+      rubroFinal = clasif.valor;
     }
 
     // El codigo se genera con los datos FINALES del producto (los del body si
@@ -578,6 +641,7 @@ const updateProductos = async (req, res) => {
           modelo: modelo !== undefined ? modelo : productoExistente.modelo,
           color: color !== undefined ? color : productoExistente.color,
           talle: talle !== undefined ? talle : productoExistente.talle,
+          publico: publicoFinal,
         },
         productoExistente.id_cliente,
         productoExistente.id_producto
@@ -616,6 +680,16 @@ const updateProductos = async (req, res) => {
         updates[campo] = valor;
       }
     });
+
+    // Clasificacion: solo se toca lo que venga en el body. Un PUT parcial
+    // (por ejemplo solo el precio) no debe borrar la clasificacion.
+    if (publico !== undefined) {
+      updates.publico = publicoFinal;
+    }
+
+    if (rubro !== undefined) {
+      updates.rubro = rubroFinal;
+    }
 
     // La curva solo se toca si viene en el body o si cambio el talle.
     //   - id_curva presente → se usa ese valor (null = sin curva)
