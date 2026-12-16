@@ -17,7 +17,8 @@ const {
   usaNumeracionCorrelativa,
   numeroVisible,
 } = require('../utils/numeracion');
-const { calcularDiferencia, round2 } = require('../utils/diferenciasCambio');
+const { calcularDiferencia } = require('../utils/diferenciasCambio');
+const { enriquecerVentas, ATRIBUTOS_PRODUCTO, ATRIBUTOS_DETALLE } = require('../utils/ventasListado');
 
 const allVentas = async (req, res) => {
   const fecha = fechaActual();
@@ -130,8 +131,17 @@ const desdeHasta = async (req, res) => {
         {
           model: DetalleVentas,
           as: 'detalles',
+          // Solo las columnas que usa la UI del listado y del detalle: traer
+          // la linea entera multiplicaba el peso del payload.
+          attributes: ATRIBUTOS_DETALLE,
           include: [
-            { model: Productos, as: 'producto' /* attributes: ['nombre'] */ },
+            {
+              model: Productos,
+              as: 'producto',
+              // Solo las columnas que usa la UI del listado y del detalle:
+              // traer la ficha entera multiplicaba el peso del payload.
+              attributes: ATRIBUTOS_PRODUCTO,
+            },
           ],
         },
         {
@@ -160,77 +170,10 @@ const desdeHasta = async (req, res) => {
       ],
     });
 
-    // Ahora agregamos el campo calculado y detectamos si es una devolución
-
-    const ventasConTotalFinal = await Promise.all(
-      ventas.map(async (venta) => {
-        // Importes del cambio con la MISMA regla del registro del cambio
-        // (SB/utils/diferenciasCambio.js):
-        //   - diferenciaACobrar: el cliente paga (hubo venta de diferencia)
-        //   - diferenciaFavorComercio: el comercio retiene (ajuste del cambio)
-        const {
-          totalDevuelto,
-          totalRecibido,
-          diferenciaACobrar,
-          diferenciaFavorComercio,
-          totalCompensado,
-        } = calcularDiferencia([
-          {
-            detalles: (venta.ventacambio || []).flatMap(
-              (c) => c.cambiodetalles || [],
-            ),
-          },
-        ]);
-
-        const diferenciaCambio = round2(totalRecibido - totalDevuelto);
-        // Total histórico: la diferencia a cobrar de un cambio ya es una venta
-        // propia. La diferencia a favor del comercio NO suma acá: es un ajuste
-        // del cambio, no una venta.
-        const totalFinal = Number(venta.total);
-
-        // ============================================================
-        // 🔄 Detectar si esta venta es de diferencia (devolución)
-        // ============================================================
-        let ventaOriginalAsociada = null;
-        const cambioQueGenero = await Cambio.findOne({
-          where: { id_venta_diferencia: venta.id_venta },
-          attributes: ['id_cambio', 'id_venta_original', 'fecha'],
-        });
-
-        if (cambioQueGenero) {
-          // Esta venta fue generada por un cambio, traer datos de la original
-          const ventaQueGenero = await Ventas.findByPk(
-            cambioQueGenero.id_venta_original,
-            {
-              attributes: ['id_venta', 'fecha'],
-            },
-          );
-
-          if (ventaQueGenero) {
-            ventaOriginalAsociada = {
-              id_venta: ventaQueGenero.id_venta,
-              nro: numeroVisible(ventaQueGenero, 'id_venta', porCorrelativo),
-              fecha: ventaQueGenero.fecha,
-              esDevolucion: true,
-              cambio_asociado: cambioQueGenero.id_cambio,
-            };
-          }
-        }
-
-        return {
-          ...venta.toJSON(),
-          nro: numeroVisible(venta, 'id_venta', porCorrelativo),
-          totalDevuelve: totalDevuelto,
-          totalRecibe: totalRecibido,
-          diferenciaCambio,
-          diferenciaACobrar,
-          diferenciaFavorComercio,
-          totalCompensado,
-          totalFinal,
-          ventaOriginalAsociada,
-        };
-      }),
-    );
+    // Importes del cambio, diferencia y venta original: en DOS consultas
+    // (antes era una consulta por venta: con miles de ventas en el rango se
+    // pasaban del timeout y la pantalla terminaba en "error de red").
+    const ventasConTotalFinal = await enriquecerVentas(ventas, porCorrelativo);
 
     res.status(200).json(ventasConTotalFinal);
   } catch (error) {
@@ -279,11 +222,13 @@ const ventasPorSucursal = async (req, res) => {
         {
           model: DetalleVentas,
           as: 'detalles',
+          attributes: ATRIBUTOS_DETALLE,
           include: [
             {
               model: Productos,
               as: 'producto',
-              // attributes opcional
+              // Solo las columnas que usa la UI del listado y del detalle.
+              attributes: ATRIBUTOS_PRODUCTO,
             },
           ],
         },
@@ -314,76 +259,9 @@ const ventasPorSucursal = async (req, res) => {
       order: ['id_venta'],
     });
 
-    // Calcular totales ajustados por cambios y detectar devoluciones
-    const ventasConTotalFinal = await Promise.all(
-      ventas.map(async (venta) => {
-        // mmm  Importes del cambio con la MISMA regla del registro del cambio
-        // (SB/utils/diferenciasCambio.js):
-        //   - diferenciaACobrar: el cliente paga (hubo venta de diferencia)
-        //   - diferenciaFavorComercio: el comercio retiene (ajuste del cambio)
-        const {
-          totalDevuelto,
-          totalRecibido,
-          diferenciaACobrar,
-          diferenciaFavorComercio,
-          totalCompensado,
-        } = calcularDiferencia([
-          {
-            detalles: (venta.ventacambio || []).flatMap(
-              (c) => c.cambiodetalles || [],
-            ),
-          },
-        ]);
-
-        const diferenciaCambio = round2(totalRecibido - totalDevuelto);
-        // Total histórico: la diferencia a cobrar de un cambio ya es una venta
-        // propia. La diferencia a favor del comercio NO suma acá: es un ajuste
-        // del cambio, no una venta.
-        const totalFinal = Number(venta.total);
-
-        // ============================================================
-        // 🔄 Detectar si esta venta es de diferencia (devolución)
-        // ============================================================
-        let ventaOriginalAsociada = null;
-        const cambioQueGenero = await Cambio.findOne({
-          where: { id_venta_diferencia: venta.id_venta },
-          attributes: ['id_cambio', 'id_venta_original', 'fecha'],
-        });
-
-        if (cambioQueGenero) {
-          // Esta venta fue generada por un cambio, traer datos de la original
-          const ventaQueGenero = await Ventas.findByPk(
-            cambioQueGenero.id_venta_original,
-            {
-              attributes: ['id_venta', 'fecha'],
-            },
-          );
-
-          if (ventaQueGenero) {
-            ventaOriginalAsociada = {
-              id_venta: ventaQueGenero.id_venta,
-              nro: numeroVisible(ventaQueGenero, 'id_venta', porCorrelativo),
-              fecha: ventaQueGenero.fecha,
-              esDevolucion: true,
-              cambio_asociado: cambioQueGenero.id_cambio,
-            };
-          }
-        }
-
-        return {
-          ...venta.toJSON(),
-          nro: numeroVisible(venta, 'id_venta', porCorrelativo),
-          totalDevuelve: totalDevuelto,
-          totalRecibe: totalRecibido,
-          diferenciaCambio,
-          diferenciaACobrar,
-          diferenciaFavorComercio,
-          totalCompensado,
-          totalFinal,
-          ventaOriginalAsociada,
-        };
-      }),
-    );
+    // Importes del cambio, diferencia y venta original: en DOS consultas
+    // (antes era una consulta por venta).
+    const ventasConTotalFinal = await enriquecerVentas(ventas, porCorrelativo);
 
     res.status(200).json(ventasConTotalFinal);
   } catch (error) {
