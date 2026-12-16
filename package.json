@@ -11,6 +11,7 @@
     "setup-db": "node scripts/setup-db.js",
     "crear-admin": "node scripts/crear-admin.js",
     "db:migrate": "npx sequelize-cli db:migrate",
+    "clasificar": "node scripts/clasificar-productos.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

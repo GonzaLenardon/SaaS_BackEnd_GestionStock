@@ -42,6 +42,17 @@ Detallecambio.init(
       type: DataTypes.INTEGER,
       allowNull: true,
     },
+    publico: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      comment:
+        'Snapshot del publico del producto al momento del cambio. En "devuelve" copia el de la venta original; en "recibe", el vigente del producto',
+    },
+    rubro: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      comment: 'Snapshot del rubro del producto al momento del cambio',
+    },
     id_cliente: {
       type: DataTypes.INTEGER,
       allowNull: true,

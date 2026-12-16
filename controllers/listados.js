@@ -9,6 +9,15 @@ const {
 const { fn, col, where: sqWhere, Op } = require('sequelize');
 const sequelize = require('../db/conection');
 const { calcularDiferencia } = require('../utils/diferenciasCambio');
+const {
+  leerConfigClasificacion,
+  PUBLICOS,
+  SIN_CLASIFICAR,
+  SIN_RUBRO,
+} = require('../utils/clasificacion');
+
+/** Redondea un importe a 2 decimales (pesos). */
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 const resumenVentas = async (req, res) => {
   try {
@@ -215,6 +224,329 @@ const resumenVentasDesdeHasta = async (req, res) => {
   }
 };
 
+/**
+ * Desglose de ventas por CLASIFICACION de producto (publico + rubro).
+ *
+ * Concepto separado del total de ventas, que no se toca:
+ *   - ventas:            lineas de venta con producto (brutas, como el total)
+ *   - devoluciones:      lo devuelto en los cambios del rango
+ *   - entregas:          lo entregado en los cambios del rango
+ *   - diferencia_cobrada: la venta de diferencia de un cambio (sin seccion)
+ *
+ * Las clasificaciones vienen de un snapshot guardado en cada linea al
+ * momento de vender / cambiar: reclasificar un producto hoy no reescribe el
+ * historial. Las lineas viejas quedan "Sin clasificar" / "Sin rubro".
+ *
+ * Responde por sucursal y tambien el total agregado, para que el Dashboard,
+ * el resumen de ventas y el comparativo por sucursales consuman el mismo
+ * endpoint.
+ *
+ * Cada bloque trae ademas `por_publico_rubro` (cruce de ambos ejes con la
+ * misma forma de las filas de por_publico + el campo `rubro`): es lo que usa
+ * el Dashboard para los totales y rubros de Hombre / Mujer.
+ */
+const clasificacionVentas = async (req, res) => {
+  try {
+    const { desde, hasta, id_sucursal } = req.body;
+
+    if (!desde || !hasta) {
+      return res.status(400).json({ error: 'Faltan fechas desde o hasta' });
+    }
+
+    // Sin tenant no hay clasificacion (el superadmin sin cliente no tiene
+    // configuracion propia): se responde apagado y la UI no muestra nada.
+    const idCliente = req.id_cliente || req.body.id_cliente || null;
+    if (!idCliente) {
+      return res.status(200).json({ activo: false, sucursales: [], total: null });
+    }
+
+    const { activo } = await leerConfigClasificacion(idCliente);
+    if (!activo) {
+      return res.status(200).json({ activo: false, sucursales: [], total: null });
+    }
+
+    const desdeFecha = new Date(desde + 'T00:00:00');
+    const hastaFecha = new Date(hasta + 'T23:59:59');
+
+    // Sucursal pedida. El empleado solo puede ver la suya.
+    let filtroSucursal =
+      id_sucursal !== undefined && id_sucursal !== null && id_sucursal !== ''
+        ? Number(id_sucursal)
+        : null;
+
+    if (req.user.rol === 'empleado') {
+      const propia = Number(req.user.id_sucursal);
+      if (filtroSucursal !== null && filtroSucursal !== propia) {
+        return res.status(403).json({ error: 'No tenés acceso a esa sucursal' });
+      }
+      filtroSucursal = propia;
+    }
+
+    // ---------------------------------------------------------------
+    // Acumuladores: uno por sucursal + el total
+    // ---------------------------------------------------------------
+    const nuevoBloque = () => ({
+      ventas: 0,
+      devoluciones: 0,
+      entregas: 0,
+      diferencia_cobrada: 0,
+      por_publico: new Map(),
+      por_rubro: new Map(),
+      // Cruce publico x rubro: alimenta los totales por sexo del Dashboard
+      // (total y rubros de Hombre/Mujer). Misma regla de acumulacion que los
+      // otros dos mapas; la clave compuesta evita un tercer anidado.
+      por_publico_rubro: new Map(),
+    });
+
+    const bloques = new Map();
+    const bloqueTotal = nuevoBloque();
+
+    const bloqueDe = (idSucursal) => {
+      const clave = Number(idSucursal);
+      if (!bloques.has(clave)) bloques.set(clave, nuevoBloque());
+      return bloques.get(clave);
+    };
+
+    /** Aplica el acumulado a la sucursal y al total a la vez. */
+    const aplicar = (idSucursal, fn) => {
+      fn(bloqueDe(idSucursal));
+      fn(bloqueTotal);
+    };
+
+    const acumular = (mapa, clave, campo, monto) => {
+      const actual =
+        mapa.get(clave) || { clave, ventas: 0, devoluciones: 0, entregas: 0 };
+      actual[campo] += monto;
+      mapa.set(clave, actual);
+    };
+
+    /** Acumula en el cruce publico x rubro (fila { publico, rubro, ... }). */
+    const acumularCruce = (bloque, publico, rubro, campo, monto) => {
+      const clavePublico = publico || SIN_CLASIFICAR;
+      const claveRubro = rubro || SIN_RUBRO;
+      const clave = `${clavePublico}||${claveRubro}`;
+      const actual =
+        bloque.por_publico_rubro.get(clave) || {
+          publico: clavePublico,
+          rubro: claveRubro,
+          ventas: 0,
+          devoluciones: 0,
+          entregas: 0,
+        };
+      actual[campo] += monto;
+      bloque.por_publico_rubro.set(clave, actual);
+    };
+
+    // ---------------------------------------------------------------
+    // 1) Lineas de venta (incluye las revertidas: el total historico de
+    //    la venta no cambia cuando hay devoluciones).
+    //    NO incluye `es_cambio`: son las filas que el flujo viejo de cambios
+    //    cargaba en la venta de diferencia para descontar stock. Ese valor
+    //    no forma parte de `venta.total` (la venta de diferencia solo tiene
+    //    la linea "Diferencia por cambio") y esas entregas ya se cuentan en
+    //    DetalleCambio, abajo.
+    // ---------------------------------------------------------------
+    const whereLineas = { id_cliente: idCliente, es_cambio: false };
+    if (filtroSucursal !== null) whereLineas.id_sucursal = filtroSucursal;
+
+    const lineas = await DetalleVentas.findAll({
+      attributes: ['id_producto', 'publico', 'rubro', 'total', 'id_sucursal'],
+      include: [
+        {
+          model: Ventas,
+          as: 'venta',
+          attributes: [],
+          required: true,
+          where: { fecha: { [Op.between]: [desdeFecha, hastaFecha] } },
+        },
+      ],
+      where: whereLineas,
+    });
+
+    for (const linea of lineas) {
+      const monto = Number(linea.total) || 0;
+
+      aplicar(linea.id_sucursal, (bloque) => {
+        // La diferencia a cobrar de un cambio es una venta monetaria sin
+        // producto: se informa aparte y no se asigna a ninguna seccion.
+        if (linea.id_producto === null || linea.id_producto === undefined) {
+          bloque.diferencia_cobrada += monto;
+          return;
+        }
+
+        bloque.ventas += monto;
+        acumular(
+          bloque.por_publico,
+          linea.publico || SIN_CLASIFICAR,
+          'ventas',
+          monto,
+        );
+        acumular(bloque.por_rubro, linea.rubro || SIN_RUBRO, 'ventas', monto);
+        acumularCruce(bloque, linea.publico, linea.rubro, 'ventas', monto);
+      });
+    }
+
+    // ---------------------------------------------------------------
+    // 2) Movimientos de los cambios del rango (devoluciones y entregas),
+    //    en la sucursal de la venta original
+    // ---------------------------------------------------------------
+    const cambios = await Cambio.findAll({
+      attributes: ['id_cambio'],
+      where: {
+        id_cliente: idCliente,
+        fecha: { [Op.between]: [desdeFecha, hastaFecha] },
+      },
+      include: [
+        {
+          model: DetalleCambio,
+          as: 'cambiodetalles',
+          attributes: ['producto_id', 'cantidad', 'precio_unitario', 'tipo', 'publico', 'rubro'],
+        },
+        {
+          model: Ventas,
+          as: 'ventaOriginal',
+          attributes: ['id_sucursal'],
+          required: true,
+        },
+      ],
+    });
+
+    for (const cambio of cambios) {
+      const idSucursal = cambio.ventaOriginal?.id_sucursal;
+      if (idSucursal === null || idSucursal === undefined) continue;
+      if (filtroSucursal !== null && Number(idSucursal) !== filtroSucursal) {
+        continue;
+      }
+
+      for (const detalle of cambio.cambiodetalles || []) {
+        const monto =
+          (Number(detalle.precio_unitario) || 0) * (Number(detalle.cantidad) || 0);
+
+        if (detalle.tipo === 'devuelve') {
+          aplicar(idSucursal, (bloque) => {
+            bloque.devoluciones += monto;
+            acumular(
+              bloque.por_publico,
+              detalle.publico || SIN_CLASIFICAR,
+              'devoluciones',
+              monto,
+            );
+            acumular(
+              bloque.por_rubro,
+              detalle.rubro || SIN_RUBRO,
+              'devoluciones',
+              monto,
+            );
+            acumularCruce(
+              bloque,
+              detalle.publico,
+              detalle.rubro,
+              'devoluciones',
+              monto,
+            );
+          });
+        } else if (detalle.tipo === 'recibe') {
+          aplicar(idSucursal, (bloque) => {
+            bloque.entregas += monto;
+            acumular(
+              bloque.por_publico,
+              detalle.publico || SIN_CLASIFICAR,
+              'entregas',
+              monto,
+            );
+            acumular(
+              bloque.por_rubro,
+              detalle.rubro || SIN_RUBRO,
+              'entregas',
+              monto,
+            );
+            acumularCruce(
+              bloque,
+              detalle.publico,
+              detalle.rubro,
+              'entregas',
+              monto,
+            );
+          });
+        }
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // 3) Salida
+    // ---------------------------------------------------------------
+    const ordenarPublico = (filas) => {
+      const orden = [...PUBLICOS, SIN_CLASIFICAR];
+      return filas.sort((a, b) => {
+        const ia = orden.indexOf(a.clave);
+        const ib = orden.indexOf(b.clave);
+        const va = ia === -1 ? orden.length : ia;
+        const vb = ib === -1 ? orden.length : ib;
+        return va !== vb ? va - vb : a.clave.localeCompare(b.clave, 'es');
+      });
+    };
+
+    const ordenarRubro = (filas) =>
+      filas.sort((a, b) => {
+        if (a.clave === SIN_RUBRO) return b.clave === SIN_RUBRO ? 0 : 1;
+        if (b.clave === SIN_RUBRO) return -1;
+        return a.clave.localeCompare(b.clave, 'es');
+      });
+
+    // Cruce: primero por publico (mismo orden que por_publico) y, dentro de
+    // cada uno, por rubro con "Sin rubro" al final.
+    const ordenarCruce = (filas) => {
+      const orden = [...PUBLICOS, SIN_CLASIFICAR];
+      return filas.sort((a, b) => {
+        const ia = orden.indexOf(a.publico);
+        const ib = orden.indexOf(b.publico);
+        const va = ia === -1 ? orden.length : ia;
+        const vb = ib === -1 ? orden.length : ib;
+        if (va !== vb) return va - vb;
+        if (a.rubro === SIN_RUBRO) return b.rubro === SIN_RUBRO ? 0 : 1;
+        if (b.rubro === SIN_RUBRO) return -1;
+        return a.rubro.localeCompare(b.rubro, 'es');
+      });
+    };
+
+    const redondearFilas = (filas) =>
+      filas.map((f) => ({
+        ...f,
+        ventas: round2(f.ventas),
+        devoluciones: round2(f.devoluciones),
+        entregas: round2(f.entregas),
+      }));
+
+    const armarBloque = (bloque) => ({
+      ventas: round2(bloque.ventas),
+      devoluciones: round2(bloque.devoluciones),
+      entregas: round2(bloque.entregas),
+      diferencia_cobrada: round2(bloque.diferencia_cobrada),
+      por_publico: redondearFilas(ordenarPublico([...bloque.por_publico.values()])),
+      por_rubro: redondearFilas(ordenarRubro([...bloque.por_rubro.values()])),
+      por_publico_rubro: redondearFilas(
+        ordenarCruce([...bloque.por_publico_rubro.values()]),
+      ),
+    });
+
+    const sucursales = [...bloques.entries()]
+      .map(([idSucursal, bloque]) => ({
+        id_sucursal: idSucursal,
+        ...armarBloque(bloque),
+      }))
+      .sort((a, b) => a.id_sucursal - b.id_sucursal);
+
+    return res.status(200).json({
+      activo: true,
+      sucursales,
+      total: armarBloque(bloqueTotal),
+    });
+  } catch (error) {
+    console.error('Error en clasificacionVentas:', error);
+    return res.status(500).json({ error: error.message });
+  }
+};
+
 const capitalStock = async (req, res) => {
   try {
     const idCliente = req.user.rol === 'superadmin' ? (req.body.id_cliente || null) : req.id_cliente;
@@ -389,6 +721,7 @@ module.exports = {
   resumenVentas,
   resumenVentasDesdeHasta,
   ventasPorSucursales,
+  clasificacionVentas,
   resumenAjustesCambios,
   capitalStock,
 };

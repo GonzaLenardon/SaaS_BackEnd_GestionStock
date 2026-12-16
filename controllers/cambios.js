@@ -772,6 +772,10 @@ const registrarCambioProducto = async (req, res) => {
           id_detalle_compra: null,
           id_cliente: req.id_cliente,
           es_cambio: false, // No es parte del cambio en si
+          // La diferencia a cobrar no es un producto: no se asigna a ninguna
+          // seccion (los reportes la muestran como concepto aparte).
+          publico: null,
+          rubro: null,
         },
         { transaction: t },
       );
@@ -804,24 +808,7 @@ const registrarCambioProducto = async (req, res) => {
 
       console.log(`➕ DEVOLVIENDO: Producto ${producto_id}, Cantidad ${cantidad}, Lote ${id_detalle_compra}`);
 
-      // 3.1 Guardar en DetalleCambio
-      const detalleCambioCreado = await DetalleCambio.create(
-        {
-          id_cambio: cambio.id_cambio,
-          producto_id,
-          cantidad,
-          precio_unitario,
-          tipo: 'devuelve',
-          id_detalle_compra,
-          id_cliente: req.id_cliente,
-          correlativo: await getNextCorrelative(req.id_cliente, 'detalle_cambio', t),
-        },
-        { transaction: t },
-      );
-
-      console.log(`✅ DetalleCambio creado ID: ${detalleCambioCreado.id_detalle_cambio}`);
-
-      // 3.2 Dividir las filas vigentes de la venta original (FIFO por fila).
+      // 3.1 Filas vigentes de la venta original (FIFO por fila).
       //     Devolucion completa de una fila: se marca revertida.
       //     Devolucion parcial: la fila baja a lo que se quedo el cliente y se
       //     crea una fila revertida por lo devuelto, con su importe exacto.
@@ -837,6 +824,28 @@ const registrarCambioProducto = async (req, res) => {
         transaction: t,
         lock: t.LOCK.UPDATE,
       });
+
+      // 3.2 Guardar en DetalleCambio. La clasificacion se copia de la linea
+      //     de la venta original: es la que vale para el historial, aunque
+      //     despues se reclasifique el producto.
+      const filaOrigen = filasVigentes[0];
+      const detalleCambioCreado = await DetalleCambio.create(
+        {
+          id_cambio: cambio.id_cambio,
+          producto_id,
+          cantidad,
+          precio_unitario,
+          tipo: 'devuelve',
+          id_detalle_compra,
+          id_cliente: req.id_cliente,
+          publico: filaOrigen?.publico ?? null,
+          rubro: filaOrigen?.rubro ?? null,
+          correlativo: await getNextCorrelative(req.id_cliente, 'detalle_cambio', t),
+        },
+        { transaction: t },
+      );
+
+      console.log(`✅ DetalleCambio creado ID: ${detalleCambioCreado.id_detalle_cambio}`);
 
       for (const fila of filasVigentes) {
         if (pendiente <= 0) break;
@@ -949,6 +958,13 @@ const registrarCambioProducto = async (req, res) => {
       let qtyToDiscount = cantidad;
       console.log(`➖ RECIBIENDO: Producto ${producto_id}, Cantidad ${cantidad} (total a descontar)`);
 
+      // Clasificacion vigente del producto entregado: es la que tiene AHORA,
+      // no la que tenia cuando se vendio el que se devuelve.
+      const productoEntregado = await Productos.findByPk(producto_id, {
+        attributes: ['publico', 'rubro'],
+        transaction: t,
+      });
+
       const lotes = await StockSucursal.findAll({
         include: [
           {
@@ -1007,6 +1023,8 @@ const registrarCambioProducto = async (req, res) => {
             tipo: 'recibe',
             id_detalle_compra: lote.id_detalle_compra,
             id_cliente: req.id_cliente,
+            publico: productoEntregado?.publico ?? null,
+            rubro: productoEntregado?.rubro ?? null,
             correlativo: await getNextCorrelative(req.id_cliente, 'detalle_cambio', t),
           },
           { transaction: t },

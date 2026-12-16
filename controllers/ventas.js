@@ -482,7 +482,7 @@ const registrarVenta = async (req, res) => {
     ];
 
     const productos = await Productos.findAll({
-      attributes: ['id_producto', 'nombre', 'precio_venta', 'activo'],
+      attributes: ['id_producto', 'nombre', 'precio_venta', 'activo', 'publico', 'rubro'],
       where: { id_producto: idsProducto, id_cliente: req.id_cliente },
       transaction: t,
       raw: true,
@@ -600,6 +600,10 @@ const registrarVenta = async (req, res) => {
               id_sucursal: sucursalVenta,
               id_detalle_compra: lote.id_detalle_compra,
               id_cliente: req.id_cliente,
+              // Copia de la clasificacion al momento de vender: si despues se
+              // reclasifica el producto, el historial no cambia.
+              publico: producto.publico ?? null,
+              rubro: producto.rubro ?? null,
             },
             { transaction: t },
           );

@@ -101,6 +101,7 @@ const {
   resumenDesdeHasta,
   resumenVentasDesdeHasta,
   ventasPorSucursales,
+  clasificacionVentas,
   resumenAjustesCambios,
   capitalStock,
 } = require('../controllers/listados');
@@ -133,7 +134,7 @@ router.get('/', (req, res) => {
   res.json({
     ok: true,
     mensaje: '¡Hola Gestion Tienda! 🚀',
-    version: '2.0.4',
+    version: '2.0.5',
   });
 });
 
@@ -412,6 +413,14 @@ router.post(
   authMiddleware,
   tenantMiddleware,
   ventasPorSucursales,
+);
+// Desglose por clasificacion de producto (publico + rubro): lo ven el
+// Dashboard, el resumen de ventas y el comparativo por sucursales.
+router.post(
+  '/listados/ventas/clasificacion',
+  authMiddleware,
+  tenantMiddleware,
+  clasificacionVentas,
 );
 // Ajustes por cambios (diferencia a favor del comercio): concepto separado
 // de las ventas, con su propio monto y cantidad.
