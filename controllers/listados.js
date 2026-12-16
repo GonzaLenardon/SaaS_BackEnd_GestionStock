@@ -19,6 +19,17 @@ const {
 /** Redondea un importe a 2 decimales (pesos). */
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
+/**
+ * Suma exacta de los totales de venta.
+ *
+ * `ventas.total` es FLOAT (4 bytes): al sumarlo en DOUBLE el resultado se va
+ * de los centavos (42.055.528,95 -> 42.055.528,9569). Como lo que ve el
+ * usuario es el importe de cada venta con 2 decimales, se convierte cada
+ * valor a DECIMAL(20,2) antes de sumar: el resultado coincide al centavo con
+ * la suma que se hacia antes en JS.
+ */
+const sumaTotales = () => fn('SUM', sequelize.literal('CAST(`ventas`.`total` AS DECIMAL(20,2))'));
+
 const resumenVentas = async (req, res) => {
   try {
     const id_sucursal = req.params.sucursal;
@@ -47,7 +58,7 @@ const resumenVentas = async (req, res) => {
       attributes: [
         'id_tipo_venta',
         'id_sucursal',
-        [fn('SUM', col('total')), 'suma_total'],
+        [sumaTotales(), 'suma_total'],
         [fn('COUNT', col('id_venta')), 'transacciones'],
       ],
       include: [
@@ -101,7 +112,15 @@ const ventasPorSucursales = async (req, res) => {
     }
 
     const ventas = await Ventas.findAll({
-      where: whereClause,
+      // El resumen se calcula en SQL: traer cada venta y sumarla en JS
+      // multiplicaba por el tamaño del rango (con miles de ventas en el
+      // rango tardaba cientos de ms solo en el agregado).
+      attributes: [
+        'id_sucursal',
+        'id_tipo_venta',
+        [sumaTotales(), 'suma_total'],
+        [fn('COUNT', col('id_venta')), 'transacciones'],
+      ],
       include: [
         {
           model: TipoVenta,
@@ -109,7 +128,9 @@ const ventasPorSucursales = async (req, res) => {
           attributes: ['tipoVenta', 'id_tipo', 'color'],
         },
       ],
-      order: ['id_tipo_venta'],
+      where: whereClause,
+      group: ['id_sucursal', 'id_tipo_venta', 'tipoVenta.id_tipo'],
+      order: ['id_sucursal', 'id_tipo_venta'],
     });
 
     const resumenPorSucursal = {};
@@ -117,24 +138,29 @@ const ventasPorSucursales = async (req, res) => {
     for (const venta of ventas) {
       const idSucursal = venta.id_sucursal;
       const tipoVentaNombre = venta.tipoVenta?.tipoVenta?.replace(/\s/g, '_') || 'otro';
-      const totalFinal = Number(venta.total);
 
       if (!resumenPorSucursal[idSucursal]) {
         resumenPorSucursal[idSucursal] = {};
       }
 
-      if (!resumenPorSucursal[idSucursal][tipoVentaNombre]) {
+      // Dos tipos de venta con el mismo nombre normalizado se suman en la
+      // misma clave (mismo criterio que el agrupado en JS).
+      const existente = resumenPorSucursal[idSucursal][tipoVentaNombre];
+      const total = Number(venta.get('suma_total')) || 0;
+      const transacciones = parseInt(venta.get('transacciones'), 10) || 0;
+
+      if (existente) {
+        existente.total += total;
+        existente.transacciones += transacciones;
+      } else {
         resumenPorSucursal[idSucursal][tipoVentaNombre] = {
-          id_tipo_venta: venta.tipoVenta.id_tipo,
+          id_tipo_venta: venta.tipoVenta?.id_tipo ?? venta.id_tipo_venta,
           tipo_venta: tipoVentaNombre,
           color: venta.tipoVenta?.color || '#FF6B9D',
-          total: 0,
-          transacciones: 0,
+          total,
+          transacciones,
         };
       }
-
-      resumenPorSucursal[idSucursal][tipoVentaNombre].total += totalFinal;
-      resumenPorSucursal[idSucursal][tipoVentaNombre].transacciones += 1;
     }
 
     const resultadoFinal = Object.entries(resumenPorSucursal).map(
@@ -175,7 +201,13 @@ const resumenVentasDesdeHasta = async (req, res) => {
     }
 
     const ventas = await Ventas.findAll({
-      where: whereClause,
+      // Resumen calculado en SQL (GROUP BY) en vez de traer cada venta y
+      // sumarla en JS.
+      attributes: [
+        'id_tipo_venta',
+        [sumaTotales(), 'suma_total'],
+        [fn('COUNT', col('id_venta')), 'transacciones'],
+      ],
       include: [
         {
           model: TipoVenta,
@@ -183,38 +215,17 @@ const resumenVentasDesdeHasta = async (req, res) => {
           attributes: ['tipoVenta', 'id_tipo', 'color'],
         },
       ],
+      where: whereClause,
+      group: ['id_tipo_venta', 'tipoVenta.id_tipo'],
+      order: ['id_tipo_venta'],
     });
 
-    const resumenMap = new Map();
-
-    for (const venta of ventas) {
-      const idTipoVenta = venta.id_tipo_venta;
-      const tipoVentaNombre = venta.tipoVenta?.tipoVenta || 'Sin nombre';
-      // El total de la venta ya es histórico. La diferencia de un cambio se
-      // registra como venta propia el día del cambio, así que no se suma aquí.
-      const totalFinal = Number(venta.total);
-
-      if (!resumenMap.has(idTipoVenta)) {
-        resumenMap.set(idTipoVenta, {
-          id_tipo_venta: idTipoVenta,
-          tipo_venta: tipoVentaNombre,
-          color: venta.tipoVenta?.color || '#FF6B9D',
-          transacciones: 0,
-          suma_total: 0,
-        });
-      }
-
-      const resumen = resumenMap.get(idTipoVenta);
-      resumen.transacciones += 1;
-      resumen.suma_total += totalFinal;
-    }
-
-    const data = Array.from(resumenMap.values()).map((resumen) => ({
-      id_tipo_venta: resumen.id_tipo_venta,
-      tipo_venta: resumen.tipo_venta,
-      color: resumen.color,
-      transacciones: resumen.transacciones,
-      suma_total: parseFloat(resumen.suma_total.toFixed(2)),
+    const data = ventas.map((venta) => ({
+      id_tipo_venta: venta.id_tipo_venta,
+      tipo_venta: venta.tipoVenta?.tipoVenta || 'Sin nombre',
+      color: venta.tipoVenta?.color || '#FF6B9D',
+      transacciones: parseInt(venta.get('transacciones'), 10) || 0,
+      suma_total: parseFloat(Number(venta.get('suma_total') || 0).toFixed(2)),
     }));
 
     return res.status(200).json(data);
