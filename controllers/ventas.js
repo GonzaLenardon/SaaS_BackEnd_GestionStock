@@ -19,6 +19,7 @@ const {
 } = require('../utils/numeracion');
 const { calcularDiferencia } = require('../utils/diferenciasCambio');
 const { enriquecerVentas, ATRIBUTOS_PRODUCTO, ATRIBUTOS_DETALLE } = require('../utils/ventasListado');
+const { leerConfigDescuentoPersonalizado } = require('../utils/descuentoPersonalizado');
 
 const allVentas = async (req, res) => {
   const fecha = fechaActual();
@@ -275,7 +276,7 @@ const { fechaActual } = require('../utils/fechaHelper');
 const registrarVenta = async (req, res) => {
   const t = await db.transaction();
   try {
-    const { id_tipo_venta, detalles } = req.body;
+    const { id_tipo_venta, detalles, porcentaje_descuento_personalizado } = req.body;
 
     // ── 1. Sucursal ────────────────────────────────────────────────────────
     // La venta se registra en la sucursal asignada al usuario. Si el usuario
@@ -332,8 +333,67 @@ const registrarVenta = async (req, res) => {
       });
     }
 
-    const porcentaje = Number(tipoVentaValido.porcentajeVenta) || 0;
+    const porcentajeTipo = Number(tipoVentaValido.porcentajeVenta) || 0;
     const esInteres = tipoVentaValido.tipo_porcentaje === 'interes';
+
+    // ── 2.b Descuento personalizado (solo admin) ───────────────────────────
+    // Reemplaza al % del tipo de venta y deja marcada la venta (null = no se
+    // aplico). El % custom siempre es un DESCUENTO: no se acepta en tipos con
+    // interes. Se valida contra la configuracion del tenant (habilitado +
+    // tope maximo).
+    let descuentoPersonalizado = null;
+    const customCrudo = porcentaje_descuento_personalizado;
+
+    if (customCrudo !== undefined && customCrudo !== null && customCrudo !== '') {
+      const esAdmin = req.user?.rol === 'admin' || req.user?.rol === 'superadmin';
+
+      if (!esAdmin) {
+        await t.rollback();
+        return res.status(403).json({
+          error: 'Solo un administrador puede aplicar un descuento personalizado',
+        });
+      }
+
+      const pct = Number(customCrudo);
+      if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+        await t.rollback();
+        return res.status(400).json({
+          error: 'El descuento personalizado debe ser un numero entre 0 y 100',
+        });
+      }
+
+      const { habilitado, maximo } = await leerConfigDescuentoPersonalizado(
+        req.id_cliente,
+        { transaction: t },
+      );
+
+      if (!habilitado) {
+        await t.rollback();
+        return res.status(400).json({
+          error: 'El descuento personalizado esta deshabilitado en la configuracion de la tienda',
+        });
+      }
+
+      if (pct > maximo) {
+        await t.rollback();
+        return res.status(400).json({
+          error: `El descuento personalizado no puede superar el ${maximo}% configurado para la tienda`,
+        });
+      }
+
+      if (esInteres) {
+        await t.rollback();
+        return res.status(400).json({
+          error: 'El descuento personalizado no se puede aplicar a un tipo de venta con interes',
+        });
+      }
+
+      descuentoPersonalizado = pct;
+    }
+
+    // Con descuento personalizado el % efectivo reemplaza al del tipo.
+    const porcentaje =
+      descuentoPersonalizado !== null ? descuentoPersonalizado : porcentajeTipo;
 
     // ── 3. Detalles ────────────────────────────────────────────────────────
     if (!Array.isArray(detalles) || detalles.length === 0) {
@@ -406,6 +466,14 @@ const registrarVenta = async (req, res) => {
     // Se guarda con signo para que total = totalBruto - monto_descuento.
     const montoDescuento = esInteres ? -montoPorcentaje : montoPorcentaje;
 
+    // Un descuento personalizado no puede dejar la venta en cero o negativa.
+    if (descuentoPersonalizado !== null && !(totalFinal > 0)) {
+      await t.rollback();
+      return res.status(400).json({
+        error: 'El descuento personalizado deja la venta en un total invalido',
+      });
+    }
+
     const correlativoVenta = await getNextCorrelative(
       req.id_cliente,
       'ventas',
@@ -418,6 +486,7 @@ const registrarVenta = async (req, res) => {
         total: totalFinal,
         porcentaje_aplicado: porcentaje,
         monto_descuento: montoDescuento,
+        porcentaje_descuento_personalizado: descuentoPersonalizado,
         id_usuario: req.user.id,
         id_sucursal: sucursalVenta,
         id_tipo_venta: tipoVentaValido.id_tipo,

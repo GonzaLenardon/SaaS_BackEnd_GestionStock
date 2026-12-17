@@ -12,7 +12,7 @@ Multi-tenant: todos los clientes comparten una sola base de datos, aislados por 
 npm run dev        # Iniciar servidor de desarrollo con nodemon (puerto 5000)
 npm start          # Iniciar servidor de producción
 npm run migrate    # Migracion 008 (.sql) via scripts/run-migration.js (sin control)
-npm run db:migrate # Migraciones 009-019 (.cjs) via sequelize-cli (control en SequelizeMeta)
+npm run db:migrate # Migraciones 009-020 (.cjs) via sequelize-cli (control en SequelizeMeta)
 npm run crear-admin # Crear superadmin (node scripts/crear-admin.js <nombre> <password>)
 ```
 
@@ -31,9 +31,9 @@ npm run crear-admin # Crear superadmin (node scripts/crear-admin.js <nombre> <pa
 
 ## Puntos críticos a tener en cuenta
 
-- **`sequelize.sync()` se ejecuta en cada arranque del servidor** (`server.js:59`) **sin `alter`**: solo crea las tablas que faltan, no altera las existentes. Los cambios de esquema van en `migrations/*.cjs` (009-019, con sequelize-cli) o en el `008_*.sql` (runner viejo). En produccion el sync está deshabilitado (`server.js:62`).
+- **`sequelize.sync()` se ejecuta en cada arranque del servidor** (`server.js:59`) **sin `alter`**: solo crea las tablas que faltan, no altera las existentes. Los cambios de esquema van en `migrations/*.cjs` (009-020, con sequelize-cli) o en el `008_*.sql` (runner viejo). En produccion el sync está deshabilitado (`server.js:62`).
 - **Las migraciones son independientes** del sync de Sequelize y hay DOS mecanismos:
-  - **`npm run db:migrate`** (sequelize-cli): ejecuta `migrations/*.cjs` (009 a 019). Cada archivo lleva el SQL inline en `up()` y queda registrado en la tabla **`SequelizeMeta`** (no se re-ejecutan). La conexion sale de `config/config.js` (lee el mismo `.env` que la app; `dialect: mysql` + `multipleStatements` para el SQL multi-sentencia). sequelize-cli prefiere `config.js` sobre `config.json` — no crear `.json`, se pisarian.
+  - **`npm run db:migrate`** (sequelize-cli): ejecuta `migrations/*.cjs` (009 a 020). Cada archivo lleva el SQL inline en `up()` y queda registrado en la tabla **`SequelizeMeta`** (no se re-ejecutan). La conexion sale de `config/config.js` (lee el mismo `.env` que la app; `dialect: mysql` + `multipleStatements` para el SQL multi-sentencia). sequelize-cli prefiere `config.js` sobre `config.json` — no crear `.json`, se pisarian.
   - **`npm run migrate`** (`scripts/run-migration.js`): ejecuta los `.sql` que queden en la carpeta (hoy solo `008_migrate_amor_data.sql`). **OJO**: no tiene tabla de control, re-ejecuta el archivo en cada corrida; el 008 tiene `UPDATE`/`INSERT` que pueden pisar cambios hechos despues. Antes de correr migraciones sobre produccion, hacer backup.
   - Los archivos `.cjs` deben seguir siendo idempotentes (CREATE TABLE IF NOT EXISTS, INSERT IGNORE / NOT EXISTS); el `CREATE INDEX` de 009 lleva guardia de "duplicate key" en JS.
 - **Los modelos deben importarse en `routes/index.js`** para que `sequelize.sync` los registre. El comentario en `server.js:12` explica esto.
@@ -45,7 +45,10 @@ npm run crear-admin # Crear superadmin (node scripts/crear-admin.js <nombre> <pa
 - **Config unificado**: `GET /config` retorna colores + logo + razon_social (de tabla `clientes`) + settings funcionales (de `cliente_config`). `updateConfig` separa automáticamente ambos orígenes.
 - **Login retorna branding**: El endpoint `POST /user/login` incluye campo `cliente` con logo, colores y razon_social del cliente.
 - **El origen de CORS** viene de `process.env.URL` - debe coincidir exactamente con la URL del frontend.
-- **Manejo de fechas**: Usar `utils/fechaHelper.js` para offset de zona horaria. No hardcodear `3 * 60 * 60 * 1000` en controllers.
+- **Manejo de fechas**: Usar `utils/fechaHelper.js` para offset de zona horaria. No hardcodear `3 * 60 * 60 * 1000` en controllers. Los endpoints que reciben un rango `desde`/`hasta` validan con `esFechaISO` (fecha real `YYYY-MM-DD`: rechaza `2026-13-01` y `2026-02-30`), no con una regex sola.
+- **Descuento personalizado en ventas** (migración 020): `ventas.porcentaje_descuento_personalizado` es **nullable** (`NULL` = no se personalizó; `0..100` = se aplicó ese % como descuento). Reemplaza al `%` del tipo de venta; `porcentaje_aplicado` guarda el % efectivo y `monto_descuento = total_bruto - total`. Solo `admin`/`superadmin` (un empleado que lo manda recibe 403), solo sobre tipos `tipo_porcentaje = 'descuento'` (en `'interes'` da 400), entre 0 y `descuento_maximo_personalizado` (clave `usar_descuento_personalizado` / `descuento_maximo_personalizado`), y el total final tiene que ser > 0. La lógica está en `utils/descuentoPersonalizado.js` + `controllers/ventas.js` (`registrarVenta`).
+- **Clasificación de producto: solo `Hombre` o `Mujer`** (`utils/clasificacion.js`, `PUBLICOS = ['Hombre', 'Mujer']`). `validarPublico` rechaza `Infantil`/`Unisex` (400) en altas y ediciones; los valores históricos que queden en la base se muestran como `Sin clasificar` (`publicoReporte`). `rubro` sigue libre dentro de los rubros del tenant.
+- **Listado `POST /listados/productos/vendidos`**: body `{ desde, hasta, id_sucursal? }`. Por producto con ventas (`detalleventas.es_cambio = 0`) o devoluciones (`detallecambios.tipo = 'devuelve'`) en el rango devuelve `cantidad_vendida`, `cantidad_devuelta`, `cantidad_neta`, `monto_vendido`, `costo_ultima_compra` (costo de `detallecompras` de la compra más reciente con `compras.fecha <= hasta`, vía `ROW_NUMBER()`), `costo_vendido` (`neta × costo`, o `null` si no hay costo), `stock_total` y `stock_por_sucursal`. El empleado queda forzado a su sucursal (403 si pide otra); las fechas se comparan como texto plano (`'YYYY-MM-DD 00:00:00'` / `'23:59:59'`) porque `ventas.fecha`/`compras.fecha` se guardan sin offset.
 - **Consumo de stock FIFO**: `registrarVenta` consume stock de los lotes más viejos primero (`StockSucursal` ordenado por `DetalleCompra.createdAt ASC`).
 - **Productos.jsx**: Las columnas de sucursal son dinámicas (no hardcodeadas). Se extraen de `stock_por_sucursal` y se renderizan por `id_sucursal`.
 - **El rollback está restringido** al cambio ID 120 únicamente (`routes/index.js:176`).

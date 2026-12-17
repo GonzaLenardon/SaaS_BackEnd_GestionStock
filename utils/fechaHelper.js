@@ -38,4 +38,21 @@ function rangoFechas(desde, hasta) {
   };
 }
 
-module.exports = { fechaActual, fechaParaQuery, rangoFechas };
+/**
+ * Valida que un string sea una fecha real en formato YYYY-MM-DD.
+ * Rechaza meses/dias fuera de rango (ej: 2026-13-01, 2026-02-30).
+ * @param {string} valor
+ * @returns {boolean}
+ */
+function esFechaISO(valor) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(valor))) return false;
+  const [anio, mes, dia] = String(valor).split('-').map(Number);
+  const d = new Date(Date.UTC(anio, mes - 1, dia));
+  return (
+    d.getUTCFullYear() === anio &&
+    d.getUTCMonth() === mes - 1 &&
+    d.getUTCDate() === dia
+  );
+}
+
+module.exports = { fechaActual, fechaParaQuery, rangoFechas, esFechaISO };

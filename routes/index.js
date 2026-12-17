@@ -104,6 +104,7 @@ const {
   clasificacionVentas,
   resumenAjustesCambios,
   capitalStock,
+  productosVendidos,
 } = require('../controllers/listados');
 const {
   verStock,
@@ -435,6 +436,14 @@ router.post(
   authMiddleware,
   tenantMiddleware,
   capitalStock,
+);
+// Productos vendidos en un rango + stock actual (reposicion) con el costo
+// de la ultima compra.
+router.post(
+  '/listados/productos/vendidos',
+  authMiddleware,
+  tenantMiddleware,
+  productosVendidos,
 );
 router.post(
   '/listados/:sucursal',

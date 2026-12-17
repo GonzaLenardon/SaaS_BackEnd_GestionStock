@@ -28,6 +28,13 @@ Ventas.init(
       type: DataTypes.FLOAT,
       allowNull: false,
     },
+    porcentaje_descuento_personalizado: {
+      type: DataTypes.FLOAT,
+      allowNull: true,
+      defaultValue: null,
+      comment:
+        'Porcentaje de descuento personalizado aplicado por un admin (reemplaza al % del tipo de venta). NULL = se uso el % del tipo',
+    },
 
     id_usuario: {
       type: DataTypes.INTEGER,

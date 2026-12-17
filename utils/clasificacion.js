@@ -4,8 +4,12 @@
  * Clasificacion de producto por tenant.
  *
  * Dos ejes independientes que se cruzan:
- *   - publico: fijo para todo el SaaS (Hombre / Mujer / Infantil / Unisex)
+ *   - publico: fijo para todo el SaaS (Hombre / Mujer)
  *   - rubro:   lista configurable por tenant (Deportivo, Urbano, ...)
+ *
+ * Los valores viejos "Infantil" y "Unisex" ya no son publicos validos: las
+ * fichas y lineas que los tengan se muestran como "Sin clasificar" y un alta
+ * o edicion con esos valores se rechaza.
  *
  * El tenant activa o no la clasificacion con la clave de configuracion
  * `usar_clasificacion_producto`; los rubros viven en `rubros_producto`
@@ -19,7 +23,7 @@ const CLAVE_ACTIVO = 'usar_clasificacion_producto';
 const CLAVE_RUBROS = 'rubros_producto';
 
 /** Publicos posibles. Sin clasificar = NULL en la base. */
-const PUBLICOS = ['Hombre', 'Mujer', 'Infantil', 'Unisex'];
+const PUBLICOS = ['Hombre', 'Mujer'];
 
 /** Etiqueta que se muestra en los reportes para una linea sin clasificar. */
 const SIN_CLASIFICAR = 'Sin clasificar';
@@ -57,6 +61,22 @@ const validarPublico = (valorCrudo) => {
   }
 
   return { ok: true, valor: encontrado };
+};
+
+/**
+ * Publico valido para los reportes.
+ *
+ * Los valores que ya no son publicos (Infantil / Unisex, guardados en datos
+ * viejos) caen a SIN_CLASIFICAR: el enum vigente es PUBLICOS.
+ *
+ * @param {*} publico
+ * @returns {string}
+ */
+const publicoReporte = (publico) => {
+  const texto = String(publico ?? '').trim();
+  if (!texto) return SIN_CLASIFICAR;
+  const encontrado = PUBLICOS.find((p) => p.toLowerCase() === texto.toLowerCase());
+  return encontrado || SIN_CLASIFICAR;
 };
 
 /**
@@ -175,6 +195,7 @@ module.exports = {
   MAX_RUBROS,
   LARGO_MAX_RUBRO,
   validarPublico,
+  publicoReporte,
   validarRubro,
   parsearRubros,
   leerConfigClasificacion,
