@@ -1,6 +1,12 @@
 const { ClienteConfig, Clientes, TipoVenta } = require('../models');
 const { invalidarCache } = require('../utils/numeracion');
 const { CLAVE_ACTIVO, CLAVE_RUBROS, parsearRubros } = require('../utils/clasificacion');
+const {
+  CLAVE_USAR,
+  CLAVE_MAXIMO,
+  USAR_DEFAULT,
+  MAXIMO_DEFAULT,
+} = require('../utils/descuentoPersonalizado');
 const db = require('../db/conection');
 
 const DEFAULT_CONFIG = {
@@ -19,6 +25,9 @@ const DEFAULT_CONFIG = {
   // Clasificacion de producto (publico + rubro): apagada por defecto.
   usar_clasificacion_producto: 'false',
   rubros_producto: '[]',
+  // Descuento personalizado por venta (solo admin): habilitado con tope 50%.
+  [CLAVE_USAR]: USAR_DEFAULT,
+  [CLAVE_MAXIMO]: MAXIMO_DEFAULT,
 };
 
 // Campos que se almacenan en la tabla clientes (no en key-value)
@@ -33,6 +42,7 @@ const CLAVES_BOOLEANAS = new Set([
   'imprimir_precio_etiqueta',
   'numeracion_por_correlativo',
   CLAVE_ACTIVO,
+  CLAVE_USAR,
 ]);
 
 // Claves enumeradas: solo los valores permitidos.
@@ -46,6 +56,7 @@ const CLAVES_NUMERICAS = {
   iva_porcentaje: [0, 100],
   stock_minimo_alerta: [0, 1000000],
   margen_impresora_etiqueta: [0, 15],
+  [CLAVE_MAXIMO]: [0, 100],
 };
 
 /**
